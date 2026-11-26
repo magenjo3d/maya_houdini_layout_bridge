@@ -1,6 +1,7 @@
 """Create and export tagged Maya geometry instances for Houdini layouts."""
 
 import json
+import math
 import os
 import re
 from functools import partial
@@ -416,6 +417,148 @@ def _tagged_instances(cmds, instance_sets):
 	return tagged
 
 
+def _world_trs(cmds, transform):
+	"""Return world translate/rotate/scale decomposed from the world matrix.
+
+	xform -q -ws -translation returns the rotate-pivot position, which differs from the
+	node origin once pivots are non-zero (e.g. after transforming with a shared selection pivot).
+	"""
+	import maya.api.OpenMaya as om
+
+	matrix = om.MMatrix(cmds.xform(transform, query=True, worldSpace=True, matrix=True))
+	transformation = om.MTransformationMatrix(matrix)
+	rotate_order = cmds.getAttr(transform + ".rotateOrder")
+	transformation.reorderRotation(rotate_order + 1)
+	translation = transformation.translation(om.MSpace.kWorld)
+	rotation = transformation.rotation(asQuaternion=False)
+	scale = transformation.scale(om.MSpace.kWorld)
+	return {
+		"translate": [translation.x, translation.y, translation.z],
+		"rotate": [math.degrees(rotation.x), math.degrees(rotation.y), math.degrees(rotation.z)],
+		"scale": [scale[0], scale[1], scale[2]],
+	}
+
+
+_PIVOT_ATTRIBUTES = ("rotatePivot", "scalePivot", "rotatePivotTranslate", "scalePivotTranslate")
+
+
+def _fix_transform(cmds, transform):
+	"""Reset pivots and shear while keeping the world-space placement unchanged."""
+	world_matrix = cmds.xform(transform, query=True, worldSpace=True, matrix=True)
+	for attribute in _PIVOT_ATTRIBUTES:
+		cmds.setAttr("{0}.{1}".format(transform, attribute), 0.0, 0.0, 0.0, type="double3")
+	cmds.setAttr(transform + ".shear", 0.0, 0.0, 0.0, type="double3")
+	cmds.xform(transform, worldSpace=True, matrix=world_matrix)
+
+
+def _add_missing_tagged_instances(cmds, target_sets):
+	"""Add transforms tagged with the asset ID attribute to their export set if missing.
+
+	Returns {set short name: [added transform short names]}.
+	"""
+	suffix = "_instances_export_set"
+	set_by_prefix = {}
+	members_by_set = {}
+	for instance_set in target_sets:
+		short_name = instance_set.rsplit("|", 1)[-1]
+		set_by_prefix[short_name[:-len(suffix)]] = instance_set
+		members = set()
+		for member in cmds.sets(instance_set, query=True) or []:
+			members.update(_set_member_transforms(cmds, member))
+		members_by_set[instance_set] = members
+
+	to_add = {}
+	for transform in cmds.ls(type="transform", long=True) or []:
+		if not cmds.attributeQuery(_ASSET_ID_ATTRIBUTE, node=transform, exists=True):
+			continue
+		asset_id = cmds.getAttr(transform + "." + _ASSET_ID_ATTRIBUTE) or ""
+		try:
+			prefix = _make_node_prefix(asset_id)
+		except ValueError:
+			continue
+		instance_set = set_by_prefix.get(prefix)
+		if instance_set and transform not in members_by_set[instance_set]:
+			to_add.setdefault(instance_set, []).append(transform)
+
+	added = {}
+	for instance_set, transforms in to_add.items():
+		cmds.sets(transforms, add=instance_set)
+		added[instance_set.rsplit("|", 1)[-1]] = [t.rsplit("|", 1)[-1] for t in transforms]
+	return added
+
+
+def _check_sets(*_):
+	"""Add tagged instances missing from the checked export sets."""
+	cmds = _maya_cmds()
+	_refresh_set_checkboxes(cmds)
+	try:
+		target_sets = _checked_export_sets(cmds)
+	except ValueError as error:
+		_show_error(str(error))
+		return
+
+	cmds.undoInfo(openChunk=True, chunkName="Check Bridge Sets")
+	try:
+		added = _add_missing_tagged_instances(cmds, target_sets)
+	finally:
+		cmds.undoInfo(closeChunk=True)
+
+	if not added:
+		message = "All tagged instances are already in their export sets."
+	else:
+		message = "\n".join(
+			"Added {0} missing instance(s) to {1}: {2}".format(len(names), set_name, ", ".join(names[:10]))
+			for set_name, names in added.items()
+		)
+	cmds.confirmDialog(
+		title="Maya to Houdini Bridge",
+		message=message,
+		button=["OK"],
+		defaultButton="OK",
+		icon="information",
+	)
+
+
+def _fix_transformations(*_):
+	"""Clean pivots/shear on all instances in the checked export sets."""
+	cmds = _maya_cmds()
+	_refresh_set_checkboxes(cmds)
+	try:
+		target_sets = _checked_export_sets(cmds)
+	except ValueError as error:
+		_show_error(str(error))
+		return
+
+	fixed = 0
+	failed = []
+	cmds.undoInfo(openChunk=True, chunkName="Fix Bridge Transforms")
+	try:
+		instances = _tagged_instances(cmds, target_sets)
+		for transform, _asset_id in instances:
+			try:
+				_fix_transform(cmds, transform)
+				fixed += 1
+			except RuntimeError as error:
+				failed.append("{0}: {1}".format(transform.rsplit("|", 1)[-1], error))
+	finally:
+		cmds.undoInfo(closeChunk=True)
+
+	if not fixed and not failed:
+		_show_error("No bridge instances found in the checked set(s).")
+		return
+
+	message = "Fixed {0} instance(s).".format(fixed)
+	if failed:
+		message += "\nFailed ({0}):\n{1}".format(len(failed), "\n".join(failed[:10]))
+	cmds.confirmDialog(
+		title="Maya to Houdini Bridge",
+		message=message,
+		button=["OK"],
+		defaultButton="OK",
+		icon="warning" if failed else "information",
+	)
+
+
 def _export_json(*_):
 	"""Write one JSON file per checked export set into a chosen folder."""
 	cmds = _maya_cmds()
@@ -447,13 +590,14 @@ def _export_json(*_):
 			"instances": [],
 		}
 		for transform, asset_id in instances:
+			trs = _world_trs(cmds, transform)
 			export_data["instances"].append(
 				{
 					"name": asset_id,
 					"asset_id": transform.rsplit("|", 1)[-1],
-					"translate": cmds.xform(transform, query=True, worldSpace=True, translation=True),
-					"rotate": cmds.xform(transform, query=True, worldSpace=True, rotation=True),
-					"scale": cmds.xform(transform, query=True, worldSpace=True, scale=True),
+					"translate": trs["translate"],
+					"rotate": trs["rotate"],
+					"scale": trs["scale"],
 				}
 			)
 
@@ -500,8 +644,8 @@ def show_ui():
 	dialog.setObjectName(_WINDOW_NAME)
 	dialog.setWindowTitle("Maya to Houdini Bridge")
 	dialog.setWindowFlags(dialog.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
-	dialog.setMinimumSize(500, 390)
-	dialog.setMaximumSize(500, 390)
+	dialog.setMinimumSize(500, 460)
+	dialog.setMaximumSize(500, 460)
 
 	grid = QtWidgets.QGridLayout(dialog)
 	grid.setContentsMargins(10, 10, 10, 10)
@@ -548,10 +692,20 @@ def show_ui():
 	refresh_button.clicked.connect(lambda *_args: _refresh_set_checkboxes(_maya_cmds()))
 	grid.addWidget(refresh_button, 6, 0, 1, 3)
 
+	check_button = QtWidgets.QPushButton("Check Sets")
+	check_button.setToolTip("Add instances tagged with mayaToHoudiniAssetId that are missing from their checked export set.")
+	check_button.clicked.connect(partial(_check_sets))
+	grid.addWidget(check_button, 7, 0, 1, 3)
+
+	fix_button = QtWidgets.QPushButton("Fix transforms")
+	fix_button.setToolTip("Reset pivots and shear on checked sets' instances, keeping their world placement.")
+	fix_button.clicked.connect(partial(_fix_transformations))
+	grid.addWidget(fix_button, 8, 0, 1, 3)
+
 	export_button = QtWidgets.QPushButton("Export Layout JSON...")
 	export_button.setMinimumHeight(30)
 	export_button.clicked.connect(partial(_export_json))
-	grid.addWidget(export_button, 7, 0, 1, 3)
+	grid.addWidget(export_button, 9, 0, 1, 3)
 
 	_QT_DIALOG = dialog
 	_refresh_set_checkboxes(cmds)
