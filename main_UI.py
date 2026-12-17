@@ -17,7 +17,7 @@ for _module_name in [name for name in sys.modules if name == "bridge_core" or na
 	del sys.modules[_module_name]
 
 from bridge_core import exporter, instancing, scene_queries, set_tools, transforms
-from bridge_core.config import ASSET_ID_ATTRIBUTE, WINDOW_NAME, WINDOW_TITLE
+from bridge_core.config import ASSET_ID_ATTRIBUTE, MASTER_FILE_NAME, WINDOW_NAME, WINDOW_TITLE
 from bridge_core.maya_env import main_maya_window, maya_cmds, qt_modules
 from bridge_core.naming import is_valid_export_set_name, leaf_name, short_name
 
@@ -244,7 +244,11 @@ def _export_json(*_):
 	if not exported_files:
 		_show_error("No bridge instances found in the checked set(s).")
 		return
-	_show_info("Exported {0} set file(s) to:\n{1}".format(len(exported_files), os.path.normpath(output_folder)))
+	_show_info(
+		"Exported {0} set file(s) plus master index ({1}) to:\n{2}".format(
+			len(exported_files), MASTER_FILE_NAME, os.path.normpath(output_folder)
+		)
+	)
 
 
 def show_ui():

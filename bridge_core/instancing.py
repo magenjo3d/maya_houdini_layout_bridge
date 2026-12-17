@@ -1,12 +1,24 @@
 """Creation of tagged instances."""
 
-from .config import ASSET_ID_ATTRIBUTE, GROUP_SUFFIX
+from .config import ASSET_ID_ATTRIBUTE, GROUP_SUFFIX, PUBLISHED_ASSET_PATH
 from .naming import instance_set_name, make_node_prefix
 from .scene_queries import existing_instance_serials
 
 
 def _create_for_source(cmds, source, asset_id, count):
 	"""Create, group, color and tag instances of one source (no undo chunk handling)."""
+	published_path = None
+	if cmds.referenceQuery(source, isNodeReferenced=True):
+		published_path = cmds.referenceQuery(source, filename=True, withoutCopyNumber=True)
+		if not published_path:
+			raise ValueError("Could not find the reference file for source {0}.".format(source))
+	else:
+		cmds.warning(
+			"Source {0} is not referenced; its instances will not have a {1} tag.".format(
+				source, PUBLISHED_ASSET_PATH
+			)
+		)
+
 	prefix = make_node_prefix(asset_id)
 	group_name = prefix + GROUP_SUFFIX
 	set_name = instance_set_name(prefix)
@@ -47,6 +59,13 @@ def _create_for_source(cmds, source, asset_id, count):
 		if not cmds.attributeQuery(ASSET_ID_ATTRIBUTE, node=instance_transform, exists=True):
 			cmds.addAttr(instance_transform, longName=ASSET_ID_ATTRIBUTE, dataType="string")
 		cmds.setAttr(instance_transform + "." + ASSET_ID_ATTRIBUTE, asset_id, type="string")
+		has_published_path = cmds.attributeQuery(PUBLISHED_ASSET_PATH, node=instance_transform, exists=True)
+		if published_path is not None:
+			if not has_published_path:
+				cmds.addAttr(instance_transform, longName=PUBLISHED_ASSET_PATH, dataType="string")
+			cmds.setAttr(instance_transform + "." + PUBLISHED_ASSET_PATH, published_path, type="string")
+		elif has_published_path:
+			cmds.deleteAttr(instance_transform + "." + PUBLISHED_ASSET_PATH)
 		created.append(instance_transform)
 
 	if created:
